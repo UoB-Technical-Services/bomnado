@@ -178,6 +178,26 @@ class SubAssemblyForkTests(TestCase):
         self.assertEqual(copied_branch.forked, self.branch_a)
         self.assertEqual(copied_branch.forked_reference_with_project, f'{self.branch_a.reference} ({self.root.reference})')
 
+    def test_copy_subtree_into_other_project_links_to_target_parent(self):
+        other = models.SubAssembly.objects.create(
+            reference='PROJECT-B', name='Project B', revision='1.0.0', is_toplevel=True, team=self.team
+        )
+        other.project = other
+        other.save()
+
+        copied = self.branch_a.copy_subtree_into(other)
+
+        self.assertEqual(copied.project, other)
+        self.assertFalse(copied.is_toplevel)
+        self.assertEqual(copied.original, self.branch_a)
+        self.assertTrue(models.SubAssemblyLineItem.objects.filter(
+            subassembly=other, child_subassembly=copied).exists())
+        copied_shared = models.SubAssembly.objects.get(project=other, original=self.shared)
+        self.assertTrue(models.SubAssemblyLineItem.objects.filter(
+            subassembly=copied, child_subassembly=copied_shared, quantity=2).exists())
+        self.assertTrue(models.SubAssemblyLineItem.objects.filter(
+            subassembly=copied_shared, child_part=self.part, quantity=4).exists())
+
     def test_copy_tree_resets_created_and_updated_timestamps(self):
         source_created = self.root.created
         source_updated = self.root.updated

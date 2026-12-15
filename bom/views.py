@@ -430,6 +430,44 @@ class SubAssemblyDuplicateView(LoginRequiredMixin, RedirectView):
         return reverse_lazy('bom:assembly_editor_update', kwargs={'pk': copied_root.id})
 
 
+@login_required(login_url='/accounts/login/')
+def assembly_copy_targets(request):
+    """List projects available to the user, or the subassemblies of a given `project_id`."""
+    teams = request.user.team_set.values_list('id')
+    assemblies = SubAssembly.objects.filter(team__in=teams)
+    project_id = request.GET.get('project_id')
+    if project_id:
+        project = get_object_or_404(assemblies, id=project_id, is_toplevel=True)
+        rows = assemblies.filter(project=project).order_by('reference')
+    else:
+        rows = assemblies.filter(is_toplevel=True).order_by('reference')
+    return JsonResponse({'results': [{'id': a.id, 'reference': a.reference, 'name': a.name} for a in rows]})
+
+
+@login_required(login_url='/accounts/login/')
+def assembly_copy_into(request):
+    """Deep copy a subassembly under a target parent subassembly in another project."""
+    if request.method != 'POST':
+        return HttpResponseNotAllowed(['POST'])
+
+    teams = request.user.team_set.values_list('id')
+    assemblies = SubAssembly.objects.filter(team__in=teams)
+    source = get_object_or_404(assemblies, id=request.POST.get('source_id'))
+    target_parent = get_object_or_404(assemblies, id=request.POST.get('target_parent_id'))
+
+    try:
+        copied = source.copy_subtree_into(target_parent)
+    except ValidationError as e:
+        return JsonResponse({'error': ', '.join(e.messages)}, status=400)
+
+    return JsonResponse({
+        'id': copied.id,
+        'reference': copied.reference,
+        'url': reverse_lazy('bom:assembly_editor_update', kwargs={'pk': copied.id}),
+        'target_parent_id': target_parent.id,
+    })
+
+
 class MainPageTester(TemplateView):
     """ For testing out the template page. """
     template_name = 'partial/app.html'

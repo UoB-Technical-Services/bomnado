@@ -12,7 +12,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.files.storage import FileSystemStorage
 from django.core.files.base import ContentFile
 from django.core.validators import RegexValidator
-from django.db import models
+from django.db import models, transaction
 from django.urls import reverse
 from django.utils.timezone import now
 from django.templatetags.static import static
@@ -545,7 +545,20 @@ class SubAssembly(models.Model):
         """Create a deep copy of this project tree, preserving shared child structure."""
         if not self.is_toplevel:
             raise ValidationError('Only top-level assemblies can be forked.')
+        return self._deep_copy(new_reference=new_reference)
 
+    def copy_subtree_into(self, target_parent, quantity=1):
+        """Deep copy this subassembly into the project of `target_parent` and attach the copy to it."""
+        if self.is_toplevel:
+            raise ValidationError('Top-level assemblies cannot be copied into another project.')
+        with transaction.atomic():
+            copied = self._deep_copy(target_project=target_parent.project)
+            SubAssemblyLineItem.objects.create(
+                subassembly=target_parent, child_subassembly=copied, quantity=quantity)
+        return copied
+
+    def _deep_copy(self, new_reference=None, target_project=None):
+        """Deep copy this assembly tree. With `target_project`, the copy joins that project instead of becoming one."""
         copied_by_source_id = {}
         source_to_children = {}
         source_to_parts = {}
@@ -566,7 +579,7 @@ class SubAssembly(models.Model):
 
             source_pk = source.pk
             source_picture_path = source.picture.path if source.picture else None
-            is_root = source_pk == self.pk
+            is_root = source_pk == self.pk and target_project is None
 
             source.pk = None
             source.picture = None
@@ -604,6 +617,8 @@ class SubAssembly(models.Model):
             return source
 
         source_root = SubAssembly.objects.get(pk=self.pk)
+        if target_project is not None:
+            return clone_assembly(source_root, target_project)
         copied_root = clone_assembly(source_root, None)
         if new_reference:
             copied_root.reference = new_reference

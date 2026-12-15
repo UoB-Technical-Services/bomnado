@@ -289,6 +289,19 @@
                 </div>
                 {% endif %}
 
+                <!-- REMIX BACKLINKS -->
+                <div>
+                    {% comment %} TODO need to check this against currently accessible teams when we add permissions {% endcomment %}
+                    <small class="text-muted"><strong><label>Remixed as:</label></strong></small>
+                    <div class="alert alert-secondary" role="alert">
+                        {% for fork in assembly.forks.all %}
+                        <a href="{% url "bom:assembly_editor_update" pk=fork.id %}">{{ fork.reference }}{% if fork.project and not fork.is_toplevel %} ({{ fork.project.reference }}){% endif %}</a>{% if not forloop.last %}, {% endif %}
+                        {% empty %}
+                        <span>This assembly has not been remixed.</span>
+                        {% endfor %}
+                    </div>
+                </div>
+
                 <div class="form-group">
                     {% usekwacro bootstrapfield form.spec %}
                 </div>
@@ -476,7 +489,10 @@
                         class="btn btn-outline-danger float-left">Delete Assembly</button>
                     {% if assembly.is_toplevel %}
                     <button type="button" onclick="duplicateAssembly('{{assembly.id}}', '{{assembly.reference}}')"
-                        class="btn btn-outline-secondary float-left ml-1">Copy/Remix Project</button>
+                        class="btn btn-outline-secondary float-left ml-1">Fork Project</button>
+                    {% else %}
+                    <button type="button" onclick="copyToProject('{{assembly.id}}', '{{assembly.reference}}')"
+                        class="btn btn-outline-secondary float-left ml-1">Copy to Existing Project</button>
                     {% endif %}
                     <button type="submit" class="btn btn-success">Save Changes</button>
                 </div>
@@ -505,6 +521,8 @@
                     {% endfor %}
                 </div>
             </div>
+
+
         </div>
     </div>
 </div>
@@ -636,19 +654,95 @@
 
     /** Create a project fork by deep-copying the current top-level assembly tree. */
     async function duplicateAssembly(assemblyID, reference) {
-        bootbox.prompt({
-            title: `Enter the new reference for a copy/remix of ${reference}`,
-            value: `${reference}-COPY`,
-            callback: (result) => {
-                if (result === null) { return; }
-                const targetReference = `${result}`.trim();
-                if (!targetReference) {
-                    bootbox.alert('Copy/Remix reference is required.');
-                    return;
+        bootbox.confirm(`Are you sure you want to fork project ${reference}?`, (result) => {
+            if (!result) { return; }
+            window.location = `{% url "bom:assembly_duplicate" %}?source_id=${assemblyID}`;
+        });
+    }
+
+    /** Fill a select element with assemblies returned by the copy-targets endpoint. */
+    async function loadCopyTargets(select, projectID) {
+        const query = projectID ? `?project_id=${projectID}` : '';
+        const response = await fetch(`{% url "bom:assembly_copy_targets" %}${query}`);
+        const data = await response.json();
+        select.innerHTML = data.results
+            .map(a => `<option value="${a.id}">${a.reference} - ${a.name}</option>`).join('');
+    }
+
+    /** Show a Bootstrap toast linking to a newly created copy. */
+    function showCopyToast(reference, url) {
+        let container = document.getElementById('toastContainer');
+        if (!container) {
+            container = document.createElement('div');
+            container.id = 'toastContainer';
+            container.style.cssText = 'position: fixed; top: 1rem; right: 1rem; z-index: 1080; min-width: 250px;';
+            document.body.appendChild(container);
+        }
+        const toast = document.createElement('div');
+        toast.className = 'toast';
+        toast.setAttribute('role', 'status');
+        toast.setAttribute('aria-live', 'polite');
+        toast.setAttribute('aria-atomic', 'true');
+        toast.innerHTML = `<div class="toast-header">
+                <strong class="mr-auto">Copy created</strong>
+                <button type="button" class="ml-2 mb-1 close" data-dismiss="toast" aria-label="Close">
+                    <span aria-hidden="true">&times;</span>
+                </button>
+            </div>
+            <div class="toast-body"><a class="toast-link" target="_blank" rel="noopener"></a></div>`;
+        const link = toast.querySelector('.toast-link');
+        link.href = url;
+        // TODO change this so that it says which project it is under
+        // TODO make it autohide after a certain amount of time
+        link.textContent = `Open ${reference}`; 
+        container.appendChild(toast);
+        $(toast).on('hidden.bs.toast', () => toast.remove());
+        $(toast).toast({ autohide: false }).toast('show');
+    }
+
+    /** Copy this subassembly (deep) under a chosen parent subassembly in any project. */
+    async function copyToProject(assemblyID, reference) {
+        const dialog = bootbox.dialog({
+            title: `Copy ${reference} to another project`,
+            message: `<div class="form-group"><label>Target project</label>
+                <select id="copyTargetProject" class="form-control"></select></div>
+                <div class="form-group"><label>Target parent subassembly</label>
+                <select id="copyTargetParent" class="form-control"></select></div>
+                <div id="copyError" class="text-danger"></div>`,
+            buttons: {
+                cancel: { label: 'Cancel', className: 'btn-secondary' },
+                confirm: {
+                    label: 'Copy',
+                    className: 'btn-success',
+                    callback: () => {
+                        const parentID = document.getElementById('copyTargetParent').value;
+                        if (!parentID) { return false; }
+                        const csrftoken = document.querySelector('[name=csrfmiddlewaretoken]').value;
+                        const body = new URLSearchParams({ source_id: assemblyID, target_parent_id: parentID });
+                        fetch('{% url "bom:assembly_copy_into" %}', {
+                            method: 'POST',
+                            headers: { 'X-CSRFToken': csrftoken },
+                            mode: 'same-origin',
+                            body
+                        }).then(async (response) => {
+                            const data = await response.json();
+                            if (!response.ok) {
+                                document.getElementById('copyError').textContent = data.error || 'Copy failed.';
+                                return;
+                            }
+                            dialog.modal('hide');
+                            showCopyToast(data.reference, data.url);
+                        });
+                        return false;
+                    }
                 }
-                window.location = `{% url "bom:assembly_duplicate" %}?source_id=${assemblyID}&target_reference=${encodeURIComponent(targetReference)}`;
             }
         });
+        const projectSelect = dialog[0].querySelector('#copyTargetProject');
+        const parentSelect = dialog[0].querySelector('#copyTargetParent');
+        projectSelect.addEventListener('change', () => loadCopyTargets(parentSelect, projectSelect.value));
+        await loadCopyTargets(projectSelect);
+        await loadCopyTargets(parentSelect, projectSelect.value);
     }
 
     /** Delete a given sub assembly line item ID. */
