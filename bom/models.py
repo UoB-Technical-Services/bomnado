@@ -371,7 +371,7 @@ class SubAssembly(models.Model):
 
     """ The top level assembly i.e. the project that this subassembly is associated with"""
     project = models.ForeignKey(
-        'self', on_delete=models.SET_DEFAULT, default=None, verbose_name='Project', related_name='children', null=True)
+        'self', on_delete=models.CASCADE, default=None, verbose_name='Project', related_name='children', null=True)
 
     """ If this assembly was copied, the original source assembly it was copied from. """
     original = models.ForeignKey(
