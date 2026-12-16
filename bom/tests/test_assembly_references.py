@@ -147,6 +147,84 @@ class AssemblyReferenceTests(TestCase):
         with self.assertRaises(ValidationError):
             source.copy_subtree_into(self.other, references={str(source.pk): 'invalid name'})
 
+    def test_copy_entire_project_handles_conflicts_and_unused_assemblies(self):
+        target_team = Team.objects.create(name='Copy target team')
+        target_team.users.add(self.client.session.get('_auth_user_id'))
+        target = SubAssembly.objects.create(
+            reference='TARGET', name='Target', revision='1.0.0', team=target_team, is_toplevel=True
+        )
+        child = self.assembly('CHILD', project=self.project)
+        other_child = self.assembly('BRANCH', project=self.project)
+        shared = self.assembly('SHARED', project=self.project)
+        unused = self.assembly('UNUSED', project=self.project)
+        external = self.assembly('EXTERNAL', is_toplevel=True)
+        external_shared = self.assembly('EXTERNAL-SHARED', project=external)
+        external_child = self.assembly('EXTERNAL-CHILD', project=external)
+        self.project.instructions = 'Use `PROJECT` with `CHILD`.'
+        self.project.save()
+        SubAssemblyLineItem.objects.create(subassembly=self.project, child_subassembly=child, notes='See `CHILD`.')
+        SubAssemblyLineItem.objects.create(subassembly=self.project, child_subassembly=other_child)
+        SubAssemblyLineItem.objects.create(subassembly=child, child_subassembly=shared)
+        SubAssemblyLineItem.objects.create(subassembly=other_child, child_subassembly=shared)
+        SubAssemblyLineItem.objects.create(subassembly=self.project, child_subassembly=external_shared)
+        SubAssemblyLineItem.objects.create(subassembly=external_shared, child_subassembly=external_child)
+        for reference in ('PROJECT', 'CHILD', 'UNUSED'):
+            SubAssembly.objects.create(reference=reference, name=reference, revision='1.0.0', team=target_team, project=target)
+        url = reverse('bom:assembly_copy_into')
+
+        def copy(references):
+            return self.client.post(url, {
+                'source_id': self.project.pk, 'target_parent_id': target.pk, 'references': json.dumps(references),
+            })
+
+        references = {}
+        for assembly in (self.project, child, unused):
+            response = copy(references)
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()['source_id'], assembly.pk)
+            self.assertFalse(SubAssembly.objects.filter(project=target, original=self.project).exists())
+            references[str(assembly.pk)] = f'{assembly.reference}-COPY'
+
+        response = copy(references)
+        self.assertEqual(response.status_code, 200)
+        copied = SubAssembly.objects.get(pk=response.json()['id'])
+        self.assertFalse(copied.is_toplevel)
+        self.assertEqual(copied.project, target)
+        self.assertEqual(copied.team, target_team)
+        self.assertEqual(copied.instructions, 'Use `PROJECT-COPY` with `CHILD-COPY`.')
+        self.assertTrue(SubAssemblyLineItem.objects.filter(subassembly=target, child_subassembly=copied).exists())
+        copied_child = SubAssembly.objects.get(project=target, original=child)
+        copied_branch = SubAssembly.objects.get(project=target, original=other_child)
+        copied_shared = SubAssembly.objects.get(project=target, original=shared)
+        copied_unused = SubAssembly.objects.get(project=target, original=unused)
+        copied_external = SubAssembly.objects.get(project=target, original=external_shared)
+        copied_external_child = SubAssembly.objects.get(project=target, original=external_child)
+        self.assertEqual(copied_unused.reference, 'UNUSED-COPY')
+        self.assertFalse(SubAssemblyLineItem.objects.filter(child_subassembly=copied_unused).exists())
+        self.assertEqual(SubAssembly.objects.filter(project=target, original=shared).count(), 1)
+        self.assertTrue(SubAssemblyLineItem.objects.filter(subassembly=copied_child, child_subassembly=copied_shared).exists())
+        self.assertTrue(SubAssemblyLineItem.objects.filter(subassembly=copied_branch, child_subassembly=copied_shared).exists())
+        self.assertTrue(SubAssemblyLineItem.objects.filter(
+            subassembly=copied_external, child_subassembly=copied_external_child
+        ).exists())
+        self.assertTrue(SubAssemblyLineItem.objects.filter(
+            subassembly=copied, child_subassembly=copied_child, notes='See `CHILD-COPY`.'
+        ).exists())
+        self.assertFalse(SubAssembly.objects.filter(project=target, original__isnull=False).exclude(team=target_team).exists())
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.instructions, 'Use `PROJECT` with `CHILD`.')
+
+    def test_copy_project_rejects_own_project_and_inaccessible_target(self):
+        url = reverse('bom:assembly_copy_into')
+        response = self.client.post(url, {'source_id': self.project.pk, 'target_parent_id': self.project.pk})
+        self.assertEqual(response.status_code, 400)
+        other_team = Team.objects.create(name='Inaccessible')
+        inaccessible = SubAssembly.objects.create(
+            reference='PRIVATE', name='Private', revision='1.0.0', team=other_team, is_toplevel=True
+        )
+        response = self.client.post(url, {'source_id': self.project.pk, 'target_parent_id': inaccessible.pk})
+        self.assertEqual(response.status_code, 404)
+
 
 class AssemblyReferenceMigrationTests(TransactionTestCase):
     migrate_from = ('bom', '0029_remix_deletion')

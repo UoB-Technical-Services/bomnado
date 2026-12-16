@@ -447,7 +447,7 @@ def assembly_copy_targets(request):
 
 @login_required(login_url='/accounts/login/')
 def assembly_copy_into(request):
-    """Deep copy a subassembly under a target parent subassembly in another project."""
+    """Deep copy an assembly or project under a target parent in an existing project."""
     if request.method != 'POST':
         return HttpResponseNotAllowed(['POST'])
 

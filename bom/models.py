@@ -585,7 +585,9 @@ class SubAssembly(models.Model):
             return self._deep_copy(new_reference=new_reference)
 
     def copy_subtree_into(self, target_parent, quantity=1, references: dict[str, str] | None = None):
-        """Deep copy this subassembly into the project of `target_parent` and attach the copy to it.
+        """Deep copy this assembly into the project of `target_parent` and attach the copy to it.
+
+        For a top-level project, also copy its unused assemblies into the target project.
 
         Args:
             target_parent: Assembly under which to attach the copied subtree.
@@ -595,10 +597,10 @@ class SubAssembly(models.Model):
         Returns:
             The copied subtree root.
         """
-        if self.is_toplevel:
-            raise ValidationError('Top-level assemblies cannot be copied into another project.')
         if not target_parent.project_id:
             raise ValidationError('The target assembly must belong to a project.')
+        if self.is_toplevel and target_parent.project_id == self.pk:
+            raise ValidationError('A project must be copied into a different project.')
         with transaction.atomic():
             copied = self._deep_copy(target_project=target_parent.project, references=references)
             SubAssemblyLineItem.objects.create(
@@ -623,18 +625,27 @@ class SubAssembly(models.Model):
         source_to_children = {}
         source_to_parts = {}
 
+        source_project_id = self.pk if self.is_toplevel else self.project_id
         if self.is_toplevel:
             source_lines = models.Q(subassembly__project_id=self.pk) | models.Q(subassembly_id=self.pk)
         else:
             source_lines = models.Q(subassembly__project=self.project)
-        line_items = SubAssemblyLineItem.objects.filter(source_lines).select_related(
+
+        def collect_line_items(lines: models.QuerySet['SubAssemblyLineItem']):
+            """Group source line items by their parent assembly.
+
+            Args:
+                lines: Line items to include in the copy.
+            """
+            for line in lines:
+                if line.child_subassembly:
+                    source_to_children.setdefault(line.subassembly_id, []).append(line)
+                else:
+                    source_to_parts.setdefault(line.subassembly_id, []).append(line)
+
+        collect_line_items(SubAssemblyLineItem.objects.filter(source_lines).select_related(
             'subassembly', 'child_subassembly', 'child_part'
-        )
-        for line in line_items:
-            if line.child_subassembly:
-                source_to_children.setdefault(line.subassembly_id, []).append(line)
-            else:
-                source_to_parts.setdefault(line.subassembly_id, []).append(line)
+        ))
 
         def clone_inherited_tables(source, copied):
             """Copy multi-table inheritance rows onto an already-saved parent copy.
@@ -678,6 +689,10 @@ class SubAssembly(models.Model):
             source_picture_path = source.picture.path if source.picture else None
             is_root = source_pk == self.pk and target_project is None
 
+            if source.project_id != source_project_id and source_pk != self.pk:
+                collect_line_items(SubAssemblyLineItem.objects.filter(subassembly_id=source_pk).select_related(
+                    'subassembly', 'child_subassembly', 'child_part'
+                ))
             source.pk = None
             source.picture = None
             source.created = now()
@@ -685,6 +700,8 @@ class SubAssembly(models.Model):
             source.original_id = source_pk
             source.original_deleted = False
             source.project = copied_root
+            if target_project is not None:
+                source.team = target_project.team
             if is_root:
                 if new_reference:
                     source.reference = new_reference
@@ -733,6 +750,9 @@ class SubAssembly(models.Model):
         source_root = SubAssembly.objects.get(pk=self.pk)
         if target_project is not None:
             copied_root = clone_assembly(source_root, target_project)
+            if self.is_toplevel:
+                for assembly in SubAssembly.objects.filter(project_id=self.pk).exclude(pk=self.pk).order_by('pk'):
+                    clone_assembly(assembly, target_project)
         else:
             copied_root = clone_assembly(source_root, None)
             copied_root.project = copied_root
