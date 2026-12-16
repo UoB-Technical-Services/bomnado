@@ -108,3 +108,38 @@ class AssemblyDeletionTests(TestCase):
         self.assertEqual(
             self.client.get(reverse('bom:assembly_editor_update', args=[detached.pk])).status_code, 404
         )
+
+    def test_editor_detail_tabs_keep_feedback_in_the_assembly_form(self):
+        source = self.assembly('SOURCE', project=self.project, original=self.other_project)
+        fork = self.assembly('FORK', project=self.other_project, original=source)
+        SubAssemblyLineItem.objects.create(subassembly=self.project, child_subassembly=source)
+        url = reverse('bom:assembly_editor_update', args=[source.pk])
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        assembly_form = response.content.decode().split('<form id="bomando-assembly-form"', 1)[1].split('</form>', 1)[0]
+        for panel in ('remix-of', 'remixed-as', 'used-by', 'feedback'):
+            self.assertIn(f'href="#{panel}"', assembly_form)
+            self.assertIn(f'id="{panel}"', assembly_form)
+        self.assertLess(assembly_form.index('name="shared"'), assembly_form.index('id="assembly-details-tabs"'))
+        self.assertLess(assembly_form.index('id="assembly-details-tabs"'), assembly_form.index('name="spec"'))
+        self.assertIn('name="review_notes"', assembly_form)
+        self.assertIn(reverse('bom:assembly_editor_update', args=[self.other_project.pk]), assembly_form)
+        self.assertIn(reverse('bom:assembly_editor_update', args=[fork.pk]), assembly_form)
+        self.assertIn(reverse('bom:assembly_editor_update', args=[self.project.pk]), assembly_form)
+
+        prefix = response.context['formset'].prefix
+        response = self.client.post(url, {
+            'reference': source.reference,
+            'name': source.name,
+            'revision': source.revision,
+            'shared': 'False',
+            'review_notes': 'Check the wiring.',
+            f'{prefix}-TOTAL_FORMS': '0',
+            f'{prefix}-INITIAL_FORMS': '0',
+            f'{prefix}-MIN_NUM_FORMS': '0',
+            f'{prefix}-MAX_NUM_FORMS': '1000',
+        })
+        self.assertEqual(response.status_code, 302)
+        source.refresh_from_db()
+        self.assertEqual(source.review_notes, 'Check the wiring.')
