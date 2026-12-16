@@ -1,0 +1,181 @@
+    async function copyAssembly(assemblyID, reference, isProject) {
+        const references = {};
+        let parentRequest = 0;
+        let copying = false;
+        const dialog = bootbox.dialog({
+            title: `Copy ${$('<div>').text(reference).html()}`,
+            message: `<div class="form-group">
+                <label for="copyTargetProject">Target project</label>
+                <select id="copyTargetProject" class="form-control"></select>
+                </div>
+                <div id="copyNewProject" class="form-group" hidden>
+                    <label for="copyNewReference">New project reference</label>
+                    <input id="copyNewReference" class="form-control">
+                </div>
+                <div id="copyExistingProject" class="form-group" hidden>
+                    <label for="copyTargetParent">Target parent subassembly</label>
+                    <select id="copyTargetParent" class="form-control"></select>
+                </div>
+                <div id="copyError" class="text-danger" role="alert"></div>`,
+            buttons: {
+                cancel: { label: 'Cancel', className: 'btn-secondary' },
+                confirm: {
+                    label: 'Copy',
+                    className: 'btn-success',
+                    callback: () => {
+                        if (copying) { return false; }
+                        error.textContent = '';
+                        if (projectSelect.value === 'new') {
+                            const newReference = newReferenceInput.value.trim();
+                            if (!newReference) {
+                                error.textContent = 'Copy/Remix reference is required.';
+                                return false;
+                            }
+                            window.location = `{% url "bom:assembly_duplicate" %}?source_id=${encodeURIComponent(assemblyID)}&target_reference=${encodeURIComponent(newReference)}`;
+                            return false;
+                        }
+                        if (!projectSelect.value || !parentSelect.value) {
+                            error.textContent = 'Select a target project and parent assembly.';
+                            return false;
+                        }
+                        copyIntoProject(parentSelect.value);
+                        return false;
+                    }
+                }
+            }
+        });
+        const root = dialog[0];
+        const projectSelect = root.querySelector('#copyTargetProject');
+        const parentSelect = root.querySelector('#copyTargetParent');
+        const newReferenceInput = root.querySelector('#copyNewReference');
+        const newProjectFields = root.querySelector('#copyNewProject');
+        const existingProjectFields = root.querySelector('#copyExistingProject');
+        const error = root.querySelector('#copyError');
+        newReferenceInput.value = `${reference}-COPY`;
+
+        async function fetchTargets(projectID) {
+            const query = projectID ? `?project_id=${encodeURIComponent(projectID)}` : '';
+            const response = await fetch(`{% url "bom:assembly_copy_targets" %}${query}`);
+            if (!response.ok) { throw new Error('Unable to load copy targets.'); }
+            return (await response.json()).results;
+        }
+
+        function addOption(select, value, label) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            select.appendChild(option);
+        }
+
+        async function updateTarget() {
+            const request = ++parentRequest;
+            Object.keys(references).forEach(key => delete references[key]);
+            error.textContent = '';
+            parentSelect.replaceChildren();
+            const projectID = projectSelect.value;
+            newProjectFields.hidden = projectID !== 'new';
+            existingProjectFields.hidden = !projectID || projectID === 'new';
+            if (!projectID || projectID === 'new') { return; }
+            try {
+                const parents = await fetchTargets(projectID);
+                if (request !== parentRequest) { return; }
+                parents.forEach(parent => addOption(parentSelect, parent.id, `${parent.reference} - ${parent.name}`));
+                if (isProject && parents.some(parent => String(parent.id) === projectID)) {
+                    parentSelect.value = projectID;
+                }
+                if (!parents.length) { error.textContent = 'No target assemblies are available.'; }
+            } catch (e) {
+                if (request === parentRequest) { error.textContent = 'Unable to load target assemblies.'; }
+            }
+        }
+
+        async function copyIntoProject(parentID) {
+            if (copying) { return; }
+            copying = true;
+            projectSelect.disabled = true;
+            parentSelect.disabled = true;
+            try {
+                const body = new URLSearchParams({
+                    source_id: assemblyID, target_parent_id: parentID, references: JSON.stringify(references)
+                });
+                const response = await fetch('{% url "bom:assembly_copy_into" %}', {
+                    method: 'POST',
+                    headers: { 'X-CSRFToken': document.querySelector('[name=csrfmiddlewaretoken]').value },
+                    mode: 'same-origin',
+                    body
+                });
+                const data = await response.json();
+                if (response.status === 409 && data.source_id) {
+                    bootbox.prompt({
+                        title: 'Assembly reference ' + $('<div>').text(data.reference).html() +
+                            ' already exists. Please choose a new reference.',
+                        value: references[data.source_id] || data.reference,
+                        callback: (value) => {
+                            if (value === null) { return; }
+                            references[data.source_id] = value.trim().toUpperCase();
+                            copyIntoProject(parentID);
+                        }
+                    });
+                    return;
+                }
+                if (!response.ok) {
+                    error.textContent = data.error || 'Copy failed.';
+                    return;
+                }
+                dialog.modal('hide');
+                showCopyToast(data.reference, data.url);
+            } catch (e) {
+                error.textContent = 'Copy failed. Please try again.';
+            } finally {
+                copying = false;
+                projectSelect.disabled = false;
+                parentSelect.disabled = false;
+            }
+        }
+
+        projectSelect.addEventListener('change', updateTarget);
+        if (isProject) {
+            addOption(projectSelect, 'new', 'New project');
+            await updateTarget();
+        }
+        try {
+            const projects = await fetchTargets();
+            projects.filter(project => !isProject || String(project.id) !== String(assemblyID))
+                .forEach(project => addOption(projectSelect, project.id, `${project.reference} - ${project.name}`));
+            if (!projectSelect.value) {
+                error.textContent = 'No target projects are available.';
+            } else if (!isProject) {
+                await updateTarget();
+            }
+        } catch (e) {
+            error.textContent = 'Unable to load target projects.';
+        }
+    }
+
+    function showCopyToast(reference, url) {
+        let container = document.getElementById('toastContainer');
+        if (!container) {
+            container = document.createElement('div');
+            container.id = 'toastContainer';
+            container.style.cssText = 'position: fixed; top: 1rem; right: 1rem; z-index: 1080; min-width: 250px;';
+            document.body.appendChild(container);
+        }
+        const toast = document.createElement('div');
+        toast.className = 'toast';
+        toast.setAttribute('role', 'status');
+        toast.setAttribute('aria-live', 'polite');
+        toast.setAttribute('aria-atomic', 'true');
+        toast.innerHTML = `<div class="toast-header">
+                <strong class="mr-auto">Copy created</strong>
+                <button type="button" class="ml-2 mb-1 close" data-dismiss="toast" aria-label="Close">
+                    <span aria-hidden="true">&times;</span>
+                </button>
+            </div>
+            <div class="toast-body"><a class="toast-link" target="_blank" rel="noopener"></a></div>`;
+        const link = toast.querySelector('.toast-link');
+        link.href = url;
+        link.textContent = `Open ${reference}`;
+        container.appendChild(toast);
+        $(toast).on('hidden.bs.toast', () => toast.remove());
+        $(toast).toast({ autohide: false }).toast('show');
+    }

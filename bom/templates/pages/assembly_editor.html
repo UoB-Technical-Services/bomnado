@@ -50,6 +50,11 @@
         justify-content: space-between;
     }
 
+    #assembly-details-tabs + .tab-content {
+        height: 8rem;
+        overflow: auto;
+    }
+
     .in-instructions:after {
         content: " ✏️";
     }
@@ -278,16 +283,63 @@
                     </div>
                 </div>
 
-                {% if assembly.forked %}
-                <div class="form-group">
-                    <small class="text-muted mb-1 d-block">
-                        <strong>Remix of:</strong>
-                    </small>
-                    <a class="btn btn-sm btn-outline-secondary" href="{% url "bom:assembly_editor_update" pk=assembly.forked.id %}">
-                        {{ assembly.forked_reference_with_project }}
-                    </a><small class="text-muted d-block mt-1">By {{ assembly.forked.team.name }}</small>
+                <ul class="nav nav-tabs" id="assembly-details-tabs" role="tablist" aria-label="Assembly details">
+                    <li class="nav-item">
+                        <a class="nav-link" id="remix-of-tab" data-toggle="tab" href="#remix-of" role="tab" aria-controls="remix-of" aria-selected="false">Remix of</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" id="remixed-as-tab" data-toggle="tab" href="#remixed-as" role="tab" aria-controls="remixed-as" aria-selected="false">Remixes</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" id="used-by-tab" data-toggle="tab" href="#used-by" role="tab" aria-controls="used-by" aria-selected="false">Used by</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link active" id="feedback-tab" data-toggle="tab" href="#feedback" role="tab" aria-controls="feedback" aria-selected="true">Feedback</a>
+                    </li>
+                </ul>
+                <div class="tab-content pt-3">
+                    <div class="tab-pane fade" id="remix-of" role="tabpanel" aria-labelledby="remix-of-tab">
+                        {% if assembly.forked %}
+                            {% if assembly.forked.is_deleted_placeholder %}
+                            <span>{{ assembly.forked_reference_with_project }}</span>
+                            {% else %}
+                            <a class="btn btn-sm btn-outline-secondary" href="{% url "bom:assembly_editor_update" pk=assembly.forked.id %}">{{ assembly.forked_reference_with_project }}</a>
+                            <small class="text-muted d-block mt-1">By {{ assembly.forked.team.name }}</small>
+                            {% endif %}
+                            {% comment %} TODO also when handling permissions we need a similar message - "the original was made private" {% endcomment %}
+                            {% if assembly.original_deleted %}
+                            <small class="text-muted d-block mt-1">The original remix source was deleted.</small>
+                            {% endif %}
+                        {% else %}
+                        <span>This assembly is not a remix.</span>
+                        {% endif %}
+                    </div>
+                    <div class="tab-pane fade" id="remixed-as" role="tabpanel" aria-labelledby="remixed-as-tab">
+                        {% comment %} TODO need to check this against currently accessible teams when we add permissions {% endcomment %}
+                        <div class="alert alert-secondary" role="alert">
+                            {% for fork in remix_forks %}
+                            <a href="{% url "bom:assembly_editor_update" pk=fork.id %}">{{ fork.reference }}{% if fork.project and not fork.is_toplevel %} ({{ fork.project.reference }}){% endif %}</a>{% if not forloop.last %}, {% endif %}
+                            {% empty %}
+                            <span>This assembly has not been remixed.</span>
+                            {% endfor %}
+                        </div>
+                    </div>
+                    <div class="tab-pane fade" id="used-by" role="tabpanel" aria-labelledby="used-by-tab">
+                        <div class="alert alert-secondary bomnado-usedby-list" role="alert">
+                            {% find_assemblies_using_part form.instance as assemblies %}
+                            {% for assy in assemblies %}
+                            {{ assy|stylised_assembly}}
+                            {% empty %}
+                            <span>This assembly is not used in any assemblies.</span>
+                            {% endfor %}
+                        </div>
+                    </div>
+                    <div class="tab-pane fade show active" id="feedback" role="tabpanel" aria-labelledby="feedback-tab">
+                        <div class="form-group">
+                            {% usekwacro bootstrapfield form.review_notes %}
+                        </div>
+                    </div>
                 </div>
-                {% endif %}
 
                 <div class="form-group">
                     {% usekwacro bootstrapfield form.spec %}
@@ -475,36 +527,16 @@
                     <button type="button" onclick="deleteAssembly('{{assembly.id}}', '{{assembly.reference}}')"
                         class="btn btn-outline-danger float-left">Delete Assembly</button>
                     {% if assembly.is_toplevel %}
-                    <button type="button" onclick="duplicateAssembly('{{assembly.id}}', '{{assembly.reference}}')"
-                        class="btn btn-outline-secondary float-left ml-1">Copy/Remix Project</button>
+                    <button type="button" onclick="copyAssembly('{{assembly.id}}', '{{assembly.reference}}', true)"
+                        class="btn btn-outline-secondary float-left ml-1">Fork Project</button>
+                    {% else %}
+                    <button type="button" onclick="copyAssembly('{{assembly.id}}', '{{assembly.reference}}', false)"
+                        class="btn btn-outline-secondary float-left ml-1">Copy to Existing Project</button>
                     {% endif %}
                     <button type="submit" class="btn btn-success">Save Changes</button>
                 </div>
 
-                <br />
-                <br />
-
-                <!-- REVIEW NOTES -->
-                <div class="form-group">
-                    {% usekwacro bootstrapfield form.review_notes %}
-                </div>
             </form>
-
-            <!-- RELATED ASSEMBLIES -->
-            <div>
-                <small class="text-muted">
-                    <a href="#" tabindex="-1" rel="tooltip" title="List of assemblies that use this assembly.">🙋🏽‍♂️</a>
-                    <strong><label>Assemblies using this assembly:</label></strong>
-                </small>
-                <div class="alert alert-secondary bomnado-usedby-list" role="alert">
-                    {% find_assemblies_using_part form.instance as assemblies %}
-                    {% for assy in assemblies %}
-                    {{ assy|stylised_assembly}}
-                    {% empty %}
-                    <span>This assembly is not used in any assemblies.</span>
-                    {% endfor %}
-                </div>
-            </div>
         </div>
     </div>
 </div>
@@ -611,6 +643,10 @@
 {% csrf_token %}
 <script type="application/javascript">
 
+    $('#feedback-tab').on('shown.bs.tab', () => {
+        MarkdownField.instances['id_review_notes-root'].editor.resize();
+    });
+
     /** Delete a given sub assembly line item ID. */
     async function deleteAssembly(id, name) {
         bootbox.confirm(`Are you sure you want to delete ${name}?
@@ -634,22 +670,7 @@
         });
     }
 
-    /** Create a project fork by deep-copying the current top-level assembly tree. */
-    async function duplicateAssembly(assemblyID, reference) {
-        bootbox.prompt({
-            title: `Enter the new reference for a copy/remix of ${reference}`,
-            value: `${reference}-COPY`,
-            callback: (result) => {
-                if (result === null) { return; }
-                const targetReference = `${result}`.trim();
-                if (!targetReference) {
-                    bootbox.alert('Copy/Remix reference is required.');
-                    return;
-                }
-                window.location = `{% url "bom:assembly_duplicate" %}?source_id=${assemblyID}&target_reference=${encodeURIComponent(targetReference)}`;
-            }
-        });
-    }
+    {% include "partial/copy_assembly_dialog.html" %}
 
     /** Delete a given sub assembly line item ID. */
     async function deleteSubAssemblyLineItem(el, lineID, name) {

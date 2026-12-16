@@ -41,6 +41,9 @@ urlpatterns = [
     path('assembly', views.DashboardView.as_view(), name='assembly_editor'),
     path('assembly/duplicate', views.SubAssemblyDuplicateView.as_view(), name='assembly_duplicate'),
 
+    path('assembly/copy-targets', views.assembly_copy_targets, name='assembly_copy_targets'),
+    path('assembly/copy-into', views.assembly_copy_into, name='assembly_copy_into'),
+
     re_path(r'^assembly/(?P<pk>([0-9]+))/export/xlsx', views.export_bom_as_xlsx, name='export_xlsx'),
     re_path(r'^assembly/(?P<pk>([0-9]+))/export/purchasing', views.export_purchasing, name='export_purchasing'),
 

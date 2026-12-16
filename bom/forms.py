@@ -86,7 +86,7 @@ class SubAssemblyForm(forms.ModelForm):
             'review_notes': 'Comments and Feedback'
         }
         help_texts = {
-            'reference': 'Abbreviated. Be consistent with others.',
+            'reference': 'Abbreviated and unique within the project. Project references must also be globally unique.',
             'name': 'Short and specific. For humans.',
             'sale_code': 'If set, the part is marked as "sellable" with this code.',
             'hs_code': 'The commodity export code for this assembly.',

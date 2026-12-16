@@ -1,6 +1,7 @@
 import base64
 import datetime
 import io
+import json
 import os
 import re
 import uuid
@@ -32,7 +33,7 @@ from django.views.generic.base import TemplateView, RedirectView
 
 from bom.forms import PartCreationForm, PartSourceFormset, SubAssemblyForm, SubAssemblyItemFormset, AttachmentForm, \
     DealFormset, DealPartFormset, DealForm
-from bom.models import Part, PartSource, SubAssembly, SubAssemblyLineItem, Attachment, Team, Deal, PCBPart, PCBSubAssembly, get_default_reference
+from bom.models import Part, PartSource, SubAssembly, SubAssemblyLineItem, Attachment, Team, Deal, PCBPart, PCBSubAssembly, get_default_reference, AssemblyReferenceConflict
 from bom.scrapers.amazon import AmazonScrape
 from bom.scrapers.rs import RSScrape
 from bom.scrapers.shopfour import Shop4Scrape
@@ -430,6 +431,55 @@ class SubAssemblyDuplicateView(LoginRequiredMixin, RedirectView):
         return reverse_lazy('bom:assembly_editor_update', kwargs={'pk': copied_root.id})
 
 
+@login_required(login_url='/accounts/login/')
+def assembly_copy_targets(request):
+    """List projects available to the user, or the subassemblies of a given `project_id`."""
+    teams = request.user.team_set.values_list('id')
+    assemblies = SubAssembly.objects.filter(team__in=teams)
+    project_id = request.GET.get('project_id')
+    if project_id:
+        project = get_object_or_404(assemblies, id=project_id, is_toplevel=True)
+        rows = assemblies.filter(project=project).order_by('reference')
+    else:
+        rows = assemblies.filter(is_toplevel=True).order_by('reference')
+    return JsonResponse({'results': [{'id': a.id, 'reference': a.reference, 'name': a.name} for a in rows]})
+
+
+@login_required(login_url='/accounts/login/')
+def assembly_copy_into(request):
+    """Deep copy an assembly or project under a target parent in an existing project."""
+    if request.method != 'POST':
+        return HttpResponseNotAllowed(['POST'])
+
+    teams = request.user.team_set.values_list('id')
+    assemblies = SubAssembly.objects.filter(team__in=teams)
+    source = get_object_or_404(assemblies, id=request.POST.get('source_id'))
+    target_parent = get_object_or_404(assemblies, id=request.POST.get('target_parent_id'))
+
+    try:
+        references = json.loads(request.POST.get('references', '{}'))
+    except (ValueError, TypeError):
+        return JsonResponse({'error': 'Invalid replacement references.'}, status=400)
+    if not isinstance(references, dict) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in references.items()
+    ):
+        return JsonResponse({'error': 'Invalid replacement references.'}, status=400)
+
+    try:
+        copied = source.copy_subtree_into(target_parent, references=references)
+    except AssemblyReferenceConflict as e:
+        return JsonResponse({'error': str(e.message), 'source_id': e.source_id, 'reference': e.reference}, status=409)
+    except ValidationError as e:
+        return JsonResponse({'error': ', '.join(e.messages)}, status=400)
+
+    return JsonResponse({
+        'id': copied.id,
+        'reference': copied.reference,
+        'url': reverse_lazy('bom:assembly_editor_update', kwargs={'pk': copied.id}),
+        'target_parent_id': target_parent.id,
+    })
+
+
 class MainPageTester(TemplateView):
     """ For testing out the template page. """
     template_name = 'partial/app.html'
@@ -769,7 +819,7 @@ def AssemblyEditorUpdateView(request, pk):
     """ Process the form on the assembly editor page. Saves updates to
     assemblies and related line items.
     """
-    assembly = get_object_or_404(SubAssembly, pk=pk)
+    assembly = get_object_or_404(SubAssembly, pk=pk, project__isnull=False)
     if not assembly.can_access(request.user):
         raise PermissionDenied('User does not have access to this Assembly')
 
@@ -886,6 +936,9 @@ def AssemblyEditorUpdateView(request, pk):
         'form': form,
         'formset': formset,
         'assembly': assembly,
+        'remix_forks': assembly.forks.filter(
+            project__isnull=False, team__in=request.user.team_set.all()
+        ).select_related('project'),
         'tree': assembly_tree,
         'orphans': [traverse(orphan, 0) for orphan in orphans],
         'error_message': error_message,

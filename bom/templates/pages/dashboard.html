@@ -29,7 +29,7 @@
         <a class="dropdown-item" download href="{% url "bom:export_xlsx" pk=product.id %}">BOM Spreadsheet</a>
     </div>
 </div>
-<button class="btn btn-outline-secondary m-1" type="button" onclick="forkProject('{{ product.id }}', '{{ product.reference }}')">Copy/Remix Project</button>
+<button class="btn btn-outline-secondary m-1" type="button" onclick="copyAssembly('{{ product.id }}', '{{ product.reference }}', true)">Copy/Remix Project</button>
 <a href="{% url "bom:assembly_editor_update" pk=product.id %}" class="btn btn-primary m-1 product-open" tabindex="-1" role="button" aria-disabled="true">Open</a>
 {% endkwacro %}
 
@@ -81,9 +81,17 @@
                         {% if product.forked %}
                         <br />
                         <small class="text-muted d-block">Remix of:</small>
+                        {% comment %} TODO fix styling of this {% endcomment %}
+                        {% if product.forked.is_deleted_placeholder %}
+                        <span>{{ product.forked_reference_with_project }}</span>
+                        {% else %}
                         <a class="btn btn-sm btn-outline-secondary mt-1" href="{% url "bom:assembly_editor_update" pk=product.forked.id %}">
                             {{ product.forked_reference_with_project }}
                         </a>
+                        {% endif %}
+                        {% if product.original_deleted %}
+                        <small class="text-muted d-block">The original remix source was deleted.</small>
+                        {% endif %}
                         {% comment %} <small class="text-muted d-block mt-1">By {{ product.forked.team.name }}</small> {% endcomment %}
                         {% endif %}
                         {% if product.deprecated|date_in_past %}
@@ -147,22 +155,8 @@
 {% endblock %}
 
 {% block jslibs %}
+{% csrf_token %}
 <script type="application/javascript">
-    function forkProject(projectID, reference) {
-        bootbox.prompt({
-            title: `Enter the new reference for a copy/remix of ${reference}`,
-            value: `${reference}-COPY`,
-            callback: (result) => {
-                if (result === null) { return; }
-                const targetReference = `${result}`.trim();
-                if (!targetReference) {
-                    bootbox.alert('Copy/Remix reference is required.');
-                    return;
-                }
-                const url = `{% url "bom:assembly_duplicate" %}?source_id=${projectID}&target_reference=${encodeURIComponent(targetReference)}`;
-                window.location = url;
-            }
-        });
-    }
+{% include "partial/copy_assembly_dialog.html" %}
 </script>
 {% endblock %}

@@ -160,10 +160,18 @@
                         <td>Remix of</td>
                         <td>
                             {% if assembly.forked %}
+                            {% comment %} TODO Fix styling of this {% endcomment %}
+                            {% if assembly.forked.is_deleted_placeholder %}
+                            {{ assembly.forked_reference_with_project }}
+                            {% else %}
                             <kbd class="assembly">
                                 <a title="{{ assembly.forked.reference }}" href="{% url "bom:assembly_editor_update" pk=assembly.forked.id %}">
                                 {{ assembly.forked_reference_with_project }}</a>
                             </kbd>
+                            {% endif %}
+                            {% if assembly.original_deleted %}
+                            <small>The original remix source was deleted.</small>
+                            {% endif %}
                             {% else %}
                             -
                             {% endif %}

@@ -48,6 +48,25 @@ class DealLineItemSerializer(serializers.ModelSerializer):
 class SubAssemblySerializer(serializers.ModelSerializer):
     picture_url = serializers.SerializerMethodField()
 
+    def validate_reference(self, value: str):
+        if self.instance and self.instance.project_id and models.SubAssembly.objects.filter(
+            project_id=self.instance.project_id, reference=value
+        ).exclude(pk=self.instance.pk).exists():
+            raise serializers.ValidationError('This reference is already used in this project.')
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        is_toplevel = attrs.get('is_toplevel', self.instance.is_toplevel if self.instance else False)
+        reference = attrs.get('reference', self.instance.reference if self.instance else None)
+        if is_toplevel and reference:
+            projects = models.SubAssembly.objects.filter(is_toplevel=True, reference=reference)
+            if self.instance:
+                projects = projects.exclude(pk=self.instance.pk)
+            if projects.exists():
+                raise serializers.ValidationError({'reference': 'This reference is already used by another project.'})
+        return attrs
+
     def get_picture_url(self, obj):
         return obj.picture_url
 
