@@ -283,9 +283,17 @@
                     <small class="text-muted mb-1 d-block">
                         <strong>Remix of:</strong>
                     </small>
-                    <a class="btn btn-sm btn-outline-secondary" href="{% url "bom:assembly_editor_update" pk=assembly.forked.id %}">
-                        {{ assembly.forked_reference_with_project }}
-                    </a><small class="text-muted d-block mt-1">By {{ assembly.forked.team.name }}</small>
+                    {% comment %} TODO looking quite messy, needs some design {% endcomment %}
+                    {% if assembly.forked.is_deleted_placeholder %}
+                    <span>{{ assembly.forked_reference_with_project }}</span>
+                    {% else %}
+                    <a class="btn btn-sm btn-outline-secondary" href="{% url "bom:assembly_editor_update" pk=assembly.forked.id %}">{{ assembly.forked_reference_with_project }}</a>
+                    <small class="text-muted d-block mt-1">By {{ assembly.forked.team.name }}</small>
+                    {% endif %}
+                    {% comment %} TODO also when handling permissions we need a similar message - "the original was made private" {% endcomment %}
+                    {% if assembly.original_deleted %}
+                    <small class="text-muted d-block mt-1">The original remix source was deleted.</small>
+                    {% endif %}
                 </div>
                 {% endif %}
 
@@ -294,7 +302,7 @@
                     {% comment %} TODO need to check this against currently accessible teams when we add permissions {% endcomment %}
                     <small class="text-muted"><strong><label>Remixed as:</label></strong></small>
                     <div class="alert alert-secondary" role="alert">
-                        {% for fork in assembly.forks.all %}
+                        {% for fork in remix_forks %}
                         <a href="{% url "bom:assembly_editor_update" pk=fork.id %}">{{ fork.reference }}{% if fork.project and not fork.is_toplevel %} ({{ fork.project.reference }}){% endif %}</a>{% if not forloop.last %}, {% endif %}
                         {% empty %}
                         <span>This assembly has not been remixed.</span>
@@ -488,7 +496,9 @@
                     <button type="button" onclick="deleteAssembly('{{assembly.id}}', '{{assembly.reference}}')"
                         class="btn btn-outline-danger float-left">Delete Assembly</button>
                     {% if assembly.is_toplevel %}
-                    <button type="button" onclick="duplicateAssembly('{{assembly.id}}', '{{assembly.reference}}')"
+                    <!-- TODO make sure to enable the "copy to project" functionality when on the top level too, making sure the top level flag is OFF-->
+                    <!-- TODO this button doesn't have the same functionality as forking from the homepage - it doesn't ask for a name -->
+                    <button type="button" onclick="duplicateAssembly('{{assembly.id}}', '{{assembly.reference}}')"  
                         class="btn btn-outline-secondary float-left ml-1">Fork Project</button>
                     {% else %}
                     <button type="button" onclick="copyToProject('{{assembly.id}}', '{{assembly.reference}}')"

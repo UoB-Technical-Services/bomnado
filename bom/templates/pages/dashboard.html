@@ -81,9 +81,17 @@
                         {% if product.forked %}
                         <br />
                         <small class="text-muted d-block">Remix of:</small>
+                        {% comment %} TODO fix styling of this {% endcomment %}
+                        {% if product.forked.is_deleted_placeholder %}
+                        <span>{{ product.forked_reference_with_project }}</span>
+                        {% else %}
                         <a class="btn btn-sm btn-outline-secondary mt-1" href="{% url "bom:assembly_editor_update" pk=product.forked.id %}">
                             {{ product.forked_reference_with_project }}
                         </a>
+                        {% endif %}
+                        {% if product.original_deleted %}
+                        <small class="text-muted d-block">The original remix source was deleted.</small>
+                        {% endif %}
                         {% comment %} <small class="text-muted d-block mt-1">By {{ product.forked.team.name }}</small> {% endcomment %}
                         {% endif %}
                         {% if product.deprecated|date_in_past %}

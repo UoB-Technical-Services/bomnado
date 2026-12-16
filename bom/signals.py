@@ -1,11 +1,27 @@
 from django.core.cache import cache
 from django.contrib.auth.models import User
-from django.db.models.signals import pre_save, post_save, post_delete
+from django.db.models import ProtectedError
+from django.db.models.signals import pre_save, post_save, pre_delete, post_delete
 from django.dispatch import receiver
 
 from bom.models import Part, SubAssembly
 from bom.utils.reference_tools import ReferenceSearch
 from bom.utils.signals import disable_for_loaddata
+
+
+@receiver(pre_delete, sender=SubAssembly)
+def preserve_remix_ancestry(sender, instance, **kwargs):
+    if instance.is_deleted_placeholder:
+        raise ProtectedError('The deleted subassembly placeholder cannot be deleted.', [instance])
+
+    assemblies = SubAssembly.objects.using(kwargs['using'])
+    forks = assemblies.filter(original_id=instance.pk)
+    if forks.exists():
+        # A previous pre_delete in this cascade may already have updated the original.
+        original_id = assemblies.values_list('original_id', flat=True).get(pk=instance.pk)
+        if original_id is None:
+            original_id = assemblies.get(is_deleted_placeholder=True).pk
+        forks.update(original_id=original_id, original_deleted=True)
 
 
 @receiver(post_save, sender=Part)

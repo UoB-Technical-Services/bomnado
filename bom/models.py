@@ -376,12 +376,25 @@ class SubAssembly(models.Model):
     """ If this assembly was copied, the original source assembly it was copied from. """
     original = models.ForeignKey(
         'self',
-        on_delete=models.SET_NULL,
+        # The pre_delete signal rewires surviving forks before deletion.
+        # see bom/signals.py - preserve_remix_ancestry
+        on_delete=models.DO_NOTHING,
         blank=True,
         null=True,
         related_name='forks',
         db_index=True
     )
+    original_deleted = models.BooleanField(default=False)
+    is_deleted_placeholder = models.BooleanField(default=False, editable=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['is_deleted_placeholder'],
+                condition=models.Q(is_deleted_placeholder=True),
+                name='unique_deleted_subassembly_placeholder',
+            ),
+        ]
 
     @property
     def is_orphan(self):
@@ -478,6 +491,9 @@ class SubAssembly(models.Model):
         """Return a fork source label, including project for non-top-level assemblies."""
         if not self.forked:
             return ''
+
+        if self.forked.is_deleted_placeholder:
+            return self.forked.name
 
         source_reference = self.forked.reference
         source_project = self.forked.project
@@ -586,6 +602,7 @@ class SubAssembly(models.Model):
             source.created = now()
             source.is_toplevel = is_root
             source.original_id = source_pk
+            source.original_deleted = False
             source.project = copied_root
             source.save()
 
