@@ -1,3 +1,4 @@
+from copy import copy
 import math
 import os
 import re
@@ -302,6 +303,13 @@ class PartSource(models.Model):
         return sorted(sources, key=_evaluate_buy_cost, reverse=True)
 
 
+class AssemblyReferenceConflict(ValidationError):
+    def __init__(self, source_id: int, reference: str):
+        self.source_id = source_id
+        self.reference = reference
+        super().__init__(f'The reference "{reference}" is already used in the target project.')
+
+
 class SubAssembly(models.Model):
     """
     A `SubAssembly` is a collection of sub-parts and further sub-assemblies that
@@ -312,7 +320,7 @@ class SubAssembly(models.Model):
     """ Fields subject to find-and-replace when `reference` is updated on selected models. """
     REFERENCE_REPLACE_FIELDS = ['instructions', 'qc_steps', 'spec']
 
-    """ Unique sub-assembly reference. For example: `CHASSIS`. """
+    """ Sub-assembly reference, unique within a project. For example: `CHASSIS`. """
     reference = models.CharField(
         max_length=100,
         validators=[validate_reference()],
@@ -389,6 +397,7 @@ class SubAssembly(models.Model):
 
     class Meta:
         constraints = [
+            models.UniqueConstraint(fields=['project', 'reference'], name='unique_assembly_reference_per_project'),
             models.UniqueConstraint(
                 fields=['is_deleted_placeholder'],
                 condition=models.Q(is_deleted_placeholder=True),
@@ -558,28 +567,63 @@ class SubAssembly(models.Model):
         return potential_parent_id in descendants
 
     def copy_tree(self, new_reference=None):
-        """Create a deep copy of this project tree, preserving shared child structure."""
+        """Create a deep copy of this project tree, preserving shared child structure.
+
+        Args:
+            new_reference: Optional reference for the copied project root.
+
+        Returns:
+            The copied project root.
+        """
         if not self.is_toplevel:
             raise ValidationError('Only top-level assemblies can be forked.')
-        return self._deep_copy(new_reference=new_reference)
+        with transaction.atomic():
+            return self._deep_copy(new_reference=new_reference)
 
-    def copy_subtree_into(self, target_parent, quantity=1):
-        """Deep copy this subassembly into the project of `target_parent` and attach the copy to it."""
+    def copy_subtree_into(self, target_parent, quantity=1, references: dict[str, str] | None = None):
+        """Deep copy this subassembly into the project of `target_parent` and attach the copy to it.
+
+        Args:
+            target_parent: Assembly under which to attach the copied subtree.
+            quantity: Quantity of the copied assembly in the new parent.
+            references: Optional mapping of source assembly IDs (as strings) to replacement references.
+
+        Returns:
+            The copied subtree root.
+        """
         if self.is_toplevel:
             raise ValidationError('Top-level assemblies cannot be copied into another project.')
+        if not target_parent.project_id:
+            raise ValidationError('The target assembly must belong to a project.')
         with transaction.atomic():
-            copied = self._deep_copy(target_project=target_parent.project)
+            copied = self._deep_copy(target_project=target_parent.project, references=references)
             SubAssemblyLineItem.objects.create(
                 subassembly=target_parent, child_subassembly=copied, quantity=quantity)
         return copied
 
-    def _deep_copy(self, new_reference=None, target_project=None):
-        """Deep copy this assembly tree. With `target_project`, the copy joins that project instead of becoming one."""
+    def _deep_copy(self, new_reference=None, target_project=None, references: dict[str, str] | None = None):
+        """Deep copy this assembly and its descendants.
+
+        Args:
+            new_reference: Optional reference for the root of a new project; ignored when copying into a project.
+            target_project: Existing project to receive the copy, or None to create a new project.
+            references: Optional mapping of source assembly IDs (as strings) to replacement references
+                when copying into an existing project.
+
+        Returns:
+            The copied root assembly.
+        """
         copied_by_source_id = {}
+        references = references or {}
+        renamed_references = {}
         source_to_children = {}
         source_to_parts = {}
 
-        line_items = SubAssemblyLineItem.objects.filter(subassembly__project=self.project).select_related(
+        if self.is_toplevel:
+            source_lines = models.Q(subassembly__project_id=self.pk) | models.Q(subassembly_id=self.pk)
+        else:
+            source_lines = models.Q(subassembly__project=self.project)
+        line_items = SubAssemblyLineItem.objects.filter(source_lines).select_related(
             'subassembly', 'child_subassembly', 'child_part'
         )
         for line in line_items:
@@ -588,12 +632,45 @@ class SubAssembly(models.Model):
             else:
                 source_to_parts.setdefault(line.subassembly_id, []).append(line)
 
+        def clone_inherited_tables(source, copied):
+            """Copy multi-table inheritance rows onto an already-saved parent copy.
+
+            Args:
+                source: Original model instance whose inherited child rows are copied.
+                copied: Saved copy of the corresponding parent instance.
+            """
+            for relation in source._meta.get_fields():
+                if not (relation.auto_created and relation.one_to_one and not relation.concrete
+                        and relation.field.remote_field.parent_link
+                        and relation.model is source.__class__):
+                    continue
+                try:
+                    child = getattr(source, relation.get_accessor_name())
+                except relation.related_model.DoesNotExist:
+                    continue
+                copied_child = copy(child)
+                setattr(copied_child, relation.field.attname, copied.pk)
+                copied_child.pk = copied.pk
+                # Insert only the child table; saving normally would overwrite its copied parent.
+                copied_child.save_base(raw=True, force_insert=True, using=copied._state.db)
+                clone_inherited_tables(child, copied_child)
+
         def clone_assembly(source, copied_root):
+            """Copy an assembly and its descendants, reusing copies of shared children.
+
+            Args:
+                source: Original assembly to copy.
+                copied_root: Target project, or None while creating a new project.
+
+            Returns:
+                The copied assembly.
+            """
             existing = copied_by_source_id.get(source.id)
             if existing:
                 return existing
 
             source_pk = source.pk
+            source_instance = SubAssembly.objects.get(pk=source_pk)
             source_picture_path = source.picture.path if source.picture else None
             is_root = source_pk == self.pk and target_project is None
 
@@ -604,7 +681,15 @@ class SubAssembly(models.Model):
             source.original_id = source_pk
             source.original_deleted = False
             source.project = copied_root
+            if target_project is not None:
+                source.reference = references.get(str(source_pk), source.reference)
+                if SubAssembly.objects.filter(project=target_project, reference=source.reference).exists():
+                    raise AssemblyReferenceConflict(source_pk, source.reference)
+                source.full_clean()
+                if source.reference != source_instance.reference:
+                    renamed_references[source_instance.reference] = source.reference
             source.save()
+            clone_inherited_tables(source_instance, source)
 
             if source_picture_path and os.path.exists(source_picture_path):
                 with open(source_picture_path, 'rb') as fh:
@@ -612,7 +697,9 @@ class SubAssembly(models.Model):
                         source.picture.save(os.path.basename(source_picture_path), file_content)
 
             copied_by_source_id[source_pk] = source
-            Attachment.copy_attachments_to_object(source_obj=SubAssembly.objects.get(pk=source_pk), target_obj=source)
+            Attachment.copy_attachments_to_object(
+                source_obj=source_instance, target_obj=source,
+            )
 
             for part_line in source_to_parts.get(source_pk, []):
                 SubAssemblyLineItem.objects.create(
@@ -635,7 +722,32 @@ class SubAssembly(models.Model):
 
         source_root = SubAssembly.objects.get(pk=self.pk)
         if target_project is not None:
-            return clone_assembly(source_root, target_project)
+            copied_root = clone_assembly(source_root, target_project)
+            if renamed_references:
+                pattern = re.compile(r'`(' + '|'.join(map(re.escape, renamed_references)) + r')`')
+
+                def replace_references(value: str):
+                    """Replace renamed, backtick-delimited references in copied text.
+
+                    Args:
+                        value: Text from a copied assembly or line item.
+
+                    Returns:
+                        The text with renamed references substituted.
+                    """
+                    return pattern.sub(lambda match: f'`{renamed_references[match.group(1)]}`', value)
+
+                copied_ids = [assembly.pk for assembly in copied_by_source_id.values()]
+                for assembly in SubAssembly.objects.filter(pk__in=copied_ids):
+                    updates = {
+                        field: replace_references(getattr(assembly, field))
+                        for field in SubAssembly.REFERENCE_REPLACE_FIELDS
+                    }
+                    SubAssembly.objects.filter(pk=assembly.pk).update(**updates)
+                for line in SubAssemblyLineItem.objects.filter(subassembly_id__in=copied_ids):
+                    SubAssemblyLineItem.objects.filter(pk=line.pk).update(notes=replace_references(line.notes))
+                copied_root.refresh_from_db()
+            return copied_root
         copied_root = clone_assembly(source_root, None)
         if new_reference:
             copied_root.reference = new_reference
@@ -647,6 +759,7 @@ class SubAssembly(models.Model):
         for copied in copied_nodes:
             if copied.pk != copied_root.pk:
                 copied.project = copied_root
+                copied.full_clean()
                 copied.save(update_fields=['project'])
 
         return copied_root
@@ -655,6 +768,10 @@ class SubAssembly(models.Model):
         super().clean()
         if not self.reference:
             raise ValidationError({'reference': 'Project name is required.'})
+        if self.project_id and SubAssembly.objects.filter(
+            project_id=self.project_id, reference=self.reference
+        ).exclude(pk=self.pk).exists():
+            raise ValidationError({'reference': 'This reference is already used in this project.'})
 
 
 class SubAssemblyLineItem(models.Model):

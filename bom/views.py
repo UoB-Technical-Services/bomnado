@@ -1,6 +1,7 @@
 import base64
 import datetime
 import io
+import json
 import os
 import re
 import uuid
@@ -32,7 +33,7 @@ from django.views.generic.base import TemplateView, RedirectView
 
 from bom.forms import PartCreationForm, PartSourceFormset, SubAssemblyForm, SubAssemblyItemFormset, AttachmentForm, \
     DealFormset, DealPartFormset, DealForm
-from bom.models import Part, PartSource, SubAssembly, SubAssemblyLineItem, Attachment, Team, Deal, PCBPart, PCBSubAssembly, get_default_reference
+from bom.models import Part, PartSource, SubAssembly, SubAssemblyLineItem, Attachment, Team, Deal, PCBPart, PCBSubAssembly, get_default_reference, AssemblyReferenceConflict
 from bom.scrapers.amazon import AmazonScrape
 from bom.scrapers.rs import RSScrape
 from bom.scrapers.shopfour import Shop4Scrape
@@ -456,7 +457,18 @@ def assembly_copy_into(request):
     target_parent = get_object_or_404(assemblies, id=request.POST.get('target_parent_id'))
 
     try:
-        copied = source.copy_subtree_into(target_parent)
+        references = json.loads(request.POST.get('references', '{}'))
+    except (ValueError, TypeError):
+        return JsonResponse({'error': 'Invalid replacement references.'}, status=400)
+    if not isinstance(references, dict) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in references.items()
+    ):
+        return JsonResponse({'error': 'Invalid replacement references.'}, status=400)
+
+    try:
+        copied = source.copy_subtree_into(target_parent, references=references)
+    except AssemblyReferenceConflict as e:
+        return JsonResponse({'error': str(e.message), 'source_id': e.source_id, 'reference': e.reference}, status=409)
     except ValidationError as e:
         return JsonResponse({'error': ', '.join(e.messages)}, status=400)
 

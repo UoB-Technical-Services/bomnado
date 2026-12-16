@@ -712,6 +712,7 @@
 
     /** Copy this subassembly (deep) under a chosen parent subassembly in any project. */
     async function copyToProject(assemblyID, reference) {
+        const references = {};
         const dialog = bootbox.dialog({
             title: `Copy ${reference} to another project`,
             message: `<div class="form-group"><label>Target project</label>
@@ -728,20 +729,42 @@
                         const parentID = document.getElementById('copyTargetParent').value;
                         if (!parentID) { return false; }
                         const csrftoken = document.querySelector('[name=csrfmiddlewaretoken]').value;
-                        const body = new URLSearchParams({ source_id: assemblyID, target_parent_id: parentID });
-                        fetch('{% url "bom:assembly_copy_into" %}', {
-                            method: 'POST',
-                            headers: { 'X-CSRFToken': csrftoken },
-                            mode: 'same-origin',
-                            body
-                        }).then(async (response) => {
+                        const copy = async () => {
+                            const body = new URLSearchParams({
+                                source_id: assemblyID, target_parent_id: parentID, references: JSON.stringify(references)
+                            });
+                            const response = await fetch('{% url "bom:assembly_copy_into" %}', {
+                                method: 'POST',
+                                headers: { 'X-CSRFToken': csrftoken },
+                                mode: 'same-origin',
+                                body
+                            });
                             const data = await response.json();
+                            if (response.status === 409 && data.source_id) {
+                                // TODO this appears for each child SubAssembly that also conflicts, looking a little confusing. Tidy up
+                                bootbox.prompt({
+                                    title: 'SubAssembly reference ' + $('<div>').text(data.reference).html() + ' already exists. Please choose a new reference.' ,
+                                    value: references[data.source_id] || data.reference,
+                                    callback: (value) => {
+                                        if (value === null) { return; }
+                                        references[data.source_id] = value.trim().toUpperCase();
+                                        copy().catch(() => {
+                                            document.getElementById('copyError').textContent =
+                                                'Copy failed. Please try again.';
+                                        });
+                                    }
+                                });
+                                return;
+                            }
                             if (!response.ok) {
                                 document.getElementById('copyError').textContent = data.error || 'Copy failed.';
                                 return;
                             }
                             dialog.modal('hide');
                             showCopyToast(data.reference, data.url);
+                        };
+                        copy().catch(() => {
+                            document.getElementById('copyError').textContent = 'Copy failed. Please try again.';
                         });
                         return false;
                     }
@@ -750,7 +773,10 @@
         });
         const projectSelect = dialog[0].querySelector('#copyTargetProject');
         const parentSelect = dialog[0].querySelector('#copyTargetParent');
-        projectSelect.addEventListener('change', () => loadCopyTargets(parentSelect, projectSelect.value));
+        projectSelect.addEventListener('change', () => {
+            Object.keys(references).forEach(key => delete references[key]);
+            loadCopyTargets(parentSelect, projectSelect.value);
+        });
         await loadCopyTargets(projectSelect);
         await loadCopyTargets(parentSelect, projectSelect.value);
     }

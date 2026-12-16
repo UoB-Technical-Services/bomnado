@@ -1,4 +1,6 @@
-from django.test import TestCase
+from django.apps import apps
+from django.db import connection, models as django_models
+from django.test import TestCase, TransactionTestCase
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse_lazy
 
@@ -198,6 +200,67 @@ class SubAssemblyForkTests(TestCase):
         self.assertTrue(models.SubAssemblyLineItem.objects.filter(
             subassembly=copied_shared, child_part=self.part, quantity=4).exists())
 
+    def test_copy_tree_preserves_pcb_project_and_shared_pcb_child(self):
+        project = models.PCBSubAssembly.objects.create(
+            reference='PCB-PROJECT', name='PCB Project', revision='1.0.0', is_toplevel=True, team=self.team
+        )
+        board = models.PCBSubAssembly.objects.create(
+            reference='BOARD', name='Board', revision='1.0.0', project=project, team=self.team
+        )
+        branch = models.SubAssembly.objects.create(
+            reference='BRANCH', name='Branch', revision='1.0.0', project=project, team=self.team
+        )
+        models.SubAssemblyLineItem.objects.create(subassembly=project, child_subassembly=board)
+        models.SubAssemblyLineItem.objects.create(subassembly=project, child_subassembly=branch)
+        models.SubAssemblyLineItem.objects.create(subassembly=branch, child_subassembly=board)
+
+        copied = project.copy_tree(new_reference='PCB-FORK')
+
+        self.assertTrue(models.PCBSubAssembly.objects.filter(pk=copied.pk).exists())
+        copied_board = models.SubAssembly.objects.get(project=copied, original=board)
+        copied_branch = models.SubAssembly.objects.get(project=copied, original=branch)
+        self.assertTrue(models.PCBSubAssembly.objects.filter(pk=copied_board.pk).exists())
+        self.assertFalse(models.PCBSubAssembly.objects.filter(pk=copied_branch.pk).exists())
+        self.assertEqual(models.SubAssemblyLineItem.objects.filter(child_subassembly=copied_board).count(), 2)
+        project.refresh_from_db()
+        board.refresh_from_db()
+        self.assertEqual(project.reference, 'PCB-PROJECT')
+        self.assertEqual(board.project_id, project.pk)
+
+    def test_copy_pcb_subtree_preserves_pcb_types_and_source(self):
+        board = models.PCBSubAssembly.objects.create(
+            reference='BOARD', name='Board', revision='1.0.0', project=self.root, team=self.team
+        )
+        nested_board = models.PCBSubAssembly.objects.create(
+            reference='NESTED-BOARD', name='Nested board', revision='1.0.0', project=self.root, team=self.team
+        )
+        models.SubAssemblyLineItem.objects.create(subassembly=board, child_subassembly=nested_board)
+        models.SubAssemblyLineItem.objects.create(subassembly=nested_board, child_part=self.part, quantity=2)
+        models.Attachment.objects.create(
+            content_object=models.SubAssembly.objects.get(pk=board.pk),
+            attachment_file=SimpleUploadedFile('board-note.txt', b'board-note', content_type='text/plain')
+        )
+        target = models.SubAssembly.objects.create(
+            reference='TARGET', name='Target', revision='1.0.0', is_toplevel=True, team=self.team
+        )
+
+        copied = board.copy_subtree_into(target)
+
+        self.assertTrue(models.PCBSubAssembly.objects.filter(pk=copied.pk).exists())
+        copied_child = models.SubAssembly.objects.get(project=target, original=nested_board)
+        self.assertTrue(models.PCBSubAssembly.objects.filter(pk=copied_child.pk).exists())
+        self.assertTrue(models.SubAssemblyLineItem.objects.filter(
+            subassembly=target, child_subassembly=copied).exists())
+        self.assertTrue(models.SubAssemblyLineItem.objects.filter(
+            subassembly=copied_child, child_part=self.part, quantity=2).exists())
+        copied_base = models.SubAssembly.objects.get(pk=copied.pk)
+        copied_attachments = models.Attachment.objects.attachments_for_object(copied_base)
+        self.assertEqual(copied_attachments.count(), 1)
+        with copied_attachments.first().attachment_file.open('rb') as attachment:
+            self.assertEqual(attachment.read(), b'board-note')
+        board.refresh_from_db()
+        self.assertEqual(board.project_id, self.root.pk)
+
     def test_copy_tree_resets_created_and_updated_timestamps(self):
         source_created = self.root.created
         source_updated = self.root.updated
@@ -245,4 +308,76 @@ class SubAssemblyForkTests(TestCase):
 
         self.assertIn(expected_url, rendered)
         self.assertNotIn(unexpected_url, rendered)
+
+
+class SubAssemblyInheritanceCopyTests(TransactionTestCase):
+    def test_copy_preserves_multiple_inheritance_tables_and_fields(self):
+        class CustomAssembly(models.SubAssembly):
+            custom_value = django_models.CharField(max_length=100)
+
+            class Meta:
+                app_label = 'bom'
+
+        class SpecializedAssembly(CustomAssembly):
+            detail = django_models.IntegerField()
+
+            class Meta:
+                app_label = 'bom'
+
+        class OtherAssembly(models.SubAssembly):
+            other_value = django_models.CharField(max_length=100)
+
+            class Meta:
+                app_label = 'bom'
+
+        classes = [CustomAssembly, SpecializedAssembly, OtherAssembly]
+        try:
+            with connection.schema_editor() as editor:
+                for model in classes:
+                    editor.create_model(model)
+
+            team = models.Team.objects.create(name='Inheritance test team')
+            project = models.SubAssembly.objects.create(
+                reference='PROJECT', name='Project', revision='1.0.0', team=team, is_toplevel=True
+            )
+            source = SpecializedAssembly.objects.create(
+                reference='SOURCE', name='Source', revision='1.0.0', team=team, project=project,
+                custom_value='custom metadata', detail=42
+            )
+            sibling = OtherAssembly(subassembly_ptr_id=source.pk, other_value='other metadata')
+            sibling.save_base(raw=True, force_insert=True)
+            models.SubAssemblyLineItem.objects.create(subassembly=project, child_subassembly=source)
+
+            copied_project = project.copy_tree()
+
+            copied = models.SubAssembly.objects.get(project=copied_project, original=source)
+            self.assertEqual(CustomAssembly.objects.get(pk=copied.pk).custom_value, 'custom metadata')
+            self.assertEqual(SpecializedAssembly.objects.get(pk=copied.pk).detail, 42)
+            self.assertEqual(OtherAssembly.objects.get(pk=copied.pk).other_value, 'other metadata')
+            source.refresh_from_db()
+            self.assertEqual(source.custom_value, 'custom metadata')
+            self.assertEqual(source.detail, 42)
+            self.assertEqual(source.project_id, project.pk)
+
+            target = models.SubAssembly.objects.create(
+                reference='TARGET', name='Target', revision='1.0.0', team=team, is_toplevel=True
+            )
+            copied_subtree = source.copy_subtree_into(target)
+            self.assertEqual(SpecializedAssembly.objects.get(pk=copied_subtree.pk).detail, 42)
+            self.assertEqual(OtherAssembly.objects.get(pk=copied_subtree.pk).other_value, 'other metadata')
+
+            special_project = SpecializedAssembly.objects.create(
+                reference='SPECIAL', name='Special', revision='1.0.0', team=team, is_toplevel=True,
+                custom_value='root metadata', detail=7
+            )
+            copied_root = special_project.copy_tree()
+            self.assertEqual(CustomAssembly.objects.get(pk=copied_root.pk).custom_value, 'root metadata')
+            self.assertEqual(SpecializedAssembly.objects.get(pk=copied_root.pk).detail, 7)
+        finally:
+            with connection.schema_editor() as editor:
+                for model in reversed(classes):
+                    editor.delete_model(model)
+            for model in classes:
+                apps.all_models['bom'].pop(model._meta.model_name, None)
+            apps.clear_cache()
 

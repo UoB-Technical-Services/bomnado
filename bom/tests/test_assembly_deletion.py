@@ -93,7 +93,7 @@ class AssemblyDeletionTests(TestCase):
         self.delete(middle)
         child.refresh_from_db()
 
-        copied = child.copy_subtree_into(self.project)
+        copied = child.copy_subtree_into(self.project, references={str(child.pk): 'CHILD-COPY'})
 
         self.assertEqual(copied.original_id, child.pk)
         self.assertFalse(copied.original_deleted)
