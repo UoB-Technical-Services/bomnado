@@ -807,7 +807,7 @@ def AssemblyEditorUpdateView(request, pk):
     """ Process the form on the assembly editor page. Saves updates to
     assemblies and related line items.
     """
-    assembly = get_object_or_404(SubAssembly, pk=pk)
+    assembly = get_object_or_404(SubAssembly, pk=pk, project__isnull=False)
     if not assembly.can_access(request.user):
         raise PermissionDenied('User does not have access to this Assembly')
 
@@ -924,6 +924,9 @@ def AssemblyEditorUpdateView(request, pk):
         'form': form,
         'formset': formset,
         'assembly': assembly,
+        'remix_forks': assembly.forks.filter(
+            project__isnull=False, team__in=request.user.team_set.all()
+        ).select_related('project'),
         'tree': assembly_tree,
         'orphans': [traverse(orphan, 0) for orphan in orphans],
         'error_message': error_message,
