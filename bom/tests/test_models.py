@@ -134,10 +134,10 @@ class SubAssemblyForkTests(TestCase):
         )
 
     def test_copy_tree_copies_project_graph(self):
-        copied_root = self.root.copy_tree()
+        copied_root = self.root.copy_tree(new_reference='PROJECT-A-COPY')
 
         self.assertNotEqual(copied_root.id, self.root.id)
-        self.assertEqual(copied_root.reference, self.root.reference)
+        self.assertEqual(copied_root.reference, 'PROJECT-A-COPY')
         self.assertTrue(copied_root.is_toplevel)
         self.assertEqual(copied_root.project_id, copied_root.id)
         self.assertEqual(copied_root.original_id, self.root.id)
@@ -272,7 +272,7 @@ class SubAssemblyForkTests(TestCase):
         self.assertGreaterEqual(copied_root.updated, copied_root.created)
 
     def test_copy_tree_copies_attachments(self):
-        copied_root = self.root.copy_tree()
+        copied_root = self.root.copy_tree(new_reference='PROJECT-A-COPY')
         copied_shared = models.SubAssembly.objects.get(project=copied_root, original=self.shared)
 
         copied_root_attachments = list(models.Attachment.objects.attachments_for_object(copied_root))
@@ -348,7 +348,7 @@ class SubAssemblyInheritanceCopyTests(TransactionTestCase):
             sibling.save_base(raw=True, force_insert=True)
             models.SubAssemblyLineItem.objects.create(subassembly=project, child_subassembly=source)
 
-            copied_project = project.copy_tree()
+            copied_project = project.copy_tree(new_reference='PROJECT-COPY')
 
             copied = models.SubAssembly.objects.get(project=copied_project, original=source)
             self.assertEqual(CustomAssembly.objects.get(pk=copied.pk).custom_value, 'custom metadata')
@@ -370,7 +370,7 @@ class SubAssemblyInheritanceCopyTests(TransactionTestCase):
                 reference='SPECIAL', name='Special', revision='1.0.0', team=team, is_toplevel=True,
                 custom_value='root metadata', detail=7
             )
-            copied_root = special_project.copy_tree()
+            copied_root = special_project.copy_tree(new_reference='SPECIAL-COPY')
             self.assertEqual(CustomAssembly.objects.get(pk=copied_root.pk).custom_value, 'root metadata')
             self.assertEqual(SpecializedAssembly.objects.get(pk=copied_root.pk).detail, 7)
         finally:

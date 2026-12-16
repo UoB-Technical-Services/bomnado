@@ -14,7 +14,7 @@ def rename_duplicate_references(apps, schema_editor):
     for duplicate in list(duplicates):
         project_id = duplicate['project_id']
         reference = duplicate['reference']
-        matching = assemblies.filter(project_id=project_id, reference=reference).order_by('-is_toplevel', 'pk')
+        matching = assemblies.filter(project_id=project_id, reference=reference).order_by('created', 'pk')
         for assembly in list(matching)[1:]:
             suffix_number = 2
             while True:

@@ -497,7 +497,6 @@
                         class="btn btn-outline-danger float-left">Delete Assembly</button>
                     {% if assembly.is_toplevel %}
                     <!-- TODO make sure to enable the "copy to project" functionality when on the top level too, making sure the top level flag is OFF-->
-                    <!-- TODO this button doesn't have the same functionality as forking from the homepage - it doesn't ask for a name -->
                     <button type="button" onclick="duplicateAssembly('{{assembly.id}}', '{{assembly.reference}}')"  
                         class="btn btn-outline-secondary float-left ml-1">Fork Project</button>
                     {% else %}
@@ -664,9 +663,18 @@
 
     /** Create a project fork by deep-copying the current top-level assembly tree. */
     async function duplicateAssembly(assemblyID, reference) {
-        bootbox.confirm(`Are you sure you want to fork project ${reference}?`, (result) => {
-            if (!result) { return; }
-            window.location = `{% url "bom:assembly_duplicate" %}?source_id=${assemblyID}`;
+        bootbox.prompt({
+            title: `Enter the new reference for a copy/remix of ${reference}`,
+            value: `${reference}-COPY`,
+            callback: (result) => {
+                if (result === null) { return; }
+                const targetReference = `${result}`.trim();
+                if (!targetReference) {
+                    bootbox.alert('Copy/Remix reference is required.');
+                    return;
+                }
+                window.location = `{% url "bom:assembly_duplicate" %}?source_id=${assemblyID}&target_reference=${encodeURIComponent(targetReference)}`;
+            }
         });
     }
 

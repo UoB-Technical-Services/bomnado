@@ -320,7 +320,7 @@ class SubAssembly(models.Model):
     """ Fields subject to find-and-replace when `reference` is updated on selected models. """
     REFERENCE_REPLACE_FIELDS = ['instructions', 'qc_steps', 'spec']
 
-    """ Sub-assembly reference, unique within a project. For example: `CHASSIS`. """
+    """ Sub-assembly reference, unique within a project; project references are globally unique. """
     reference = models.CharField(
         max_length=100,
         validators=[validate_reference()],
@@ -398,6 +398,10 @@ class SubAssembly(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=['project', 'reference'], name='unique_assembly_reference_per_project'),
+            models.UniqueConstraint(
+                fields=['reference'], condition=models.Q(is_toplevel=True),
+                name='unique_top_level_project_reference',
+            ),
             models.UniqueConstraint(
                 fields=['is_deleted_placeholder'],
                 condition=models.Q(is_deleted_placeholder=True),
@@ -570,7 +574,7 @@ class SubAssembly(models.Model):
         """Create a deep copy of this project tree, preserving shared child structure.
 
         Args:
-            new_reference: Optional reference for the copied project root.
+            new_reference: Reference for the copied project root; it must not match an existing project.
 
         Returns:
             The copied project root.
@@ -681,7 +685,13 @@ class SubAssembly(models.Model):
             source.original_id = source_pk
             source.original_deleted = False
             source.project = copied_root
-            if target_project is not None:
+            if is_root:
+                if new_reference:
+                    source.reference = new_reference
+                source.full_clean(exclude=['project'])
+                if source.reference != source_instance.reference:
+                    renamed_references[source_instance.reference] = source.reference
+            elif target_project is not None:
                 source.reference = references.get(str(source_pk), source.reference)
                 if SubAssembly.objects.filter(project=target_project, reference=source.reference).exists():
                     raise AssemblyReferenceConflict(source_pk, source.reference)
@@ -723,51 +733,53 @@ class SubAssembly(models.Model):
         source_root = SubAssembly.objects.get(pk=self.pk)
         if target_project is not None:
             copied_root = clone_assembly(source_root, target_project)
-            if renamed_references:
-                pattern = re.compile(r'`(' + '|'.join(map(re.escape, renamed_references)) + r')`')
+        else:
+            copied_root = clone_assembly(source_root, None)
+            copied_root.project = copied_root
+            copied_root.full_clean()
+            copied_root.save(update_fields=['reference', 'project'])
 
-                def replace_references(value: str):
-                    """Replace renamed, backtick-delimited references in copied text.
+            copied_nodes = list(copied_by_source_id.values())
+            for copied in copied_nodes:
+                if copied.pk != copied_root.pk:
+                    copied.project = copied_root
+                    copied.full_clean()
+                    copied.save(update_fields=['project'])
 
-                    Args:
-                        value: Text from a copied assembly or line item.
+        if renamed_references:
+            pattern = re.compile(r'`(' + '|'.join(map(re.escape, renamed_references)) + r')`')
 
-                    Returns:
-                        The text with renamed references substituted.
-                    """
-                    return pattern.sub(lambda match: f'`{renamed_references[match.group(1)]}`', value)
+            def replace_references(value: str):
+                """Replace renamed, backtick-delimited references in copied text.
 
-                copied_ids = [assembly.pk for assembly in copied_by_source_id.values()]
-                for assembly in SubAssembly.objects.filter(pk__in=copied_ids):
-                    updates = {
-                        field: replace_references(getattr(assembly, field))
-                        for field in SubAssembly.REFERENCE_REPLACE_FIELDS
-                    }
-                    SubAssembly.objects.filter(pk=assembly.pk).update(**updates)
-                for line in SubAssemblyLineItem.objects.filter(subassembly_id__in=copied_ids):
-                    SubAssemblyLineItem.objects.filter(pk=line.pk).update(notes=replace_references(line.notes))
-                copied_root.refresh_from_db()
-            return copied_root
-        copied_root = clone_assembly(source_root, None)
-        if new_reference:
-            copied_root.reference = new_reference
-        copied_root.project = copied_root
-        copied_root.full_clean()
-        copied_root.save(update_fields=['reference', 'project'])
+                Args:
+                    value: Text from a copied assembly or line item.
 
-        copied_nodes = list(copied_by_source_id.values())
-        for copied in copied_nodes:
-            if copied.pk != copied_root.pk:
-                copied.project = copied_root
-                copied.full_clean()
-                copied.save(update_fields=['project'])
+                Returns:
+                    The text with renamed references substituted.
+                """
+                return pattern.sub(lambda match: f'`{renamed_references[match.group(1)]}`', value)
 
+            copied_ids = [assembly.pk for assembly in copied_by_source_id.values()]
+            for assembly in SubAssembly.objects.filter(pk__in=copied_ids):
+                updates = {
+                    field: replace_references(getattr(assembly, field))
+                    for field in SubAssembly.REFERENCE_REPLACE_FIELDS
+                }
+                SubAssembly.objects.filter(pk=assembly.pk).update(**updates)
+            for line in SubAssemblyLineItem.objects.filter(subassembly_id__in=copied_ids):
+                SubAssemblyLineItem.objects.filter(pk=line.pk).update(notes=replace_references(line.notes))
+            copied_root.refresh_from_db()
         return copied_root
 
     def clean(self):
         super().clean()
         if not self.reference:
             raise ValidationError({'reference': 'Project name is required.'})
+        if self.is_toplevel and SubAssembly.objects.filter(
+            is_toplevel=True, reference=self.reference
+        ).exclude(pk=self.pk).exists():
+            raise ValidationError({'reference': 'This reference is already used by another project.'})
         if self.project_id and SubAssembly.objects.filter(
             project_id=self.project_id, reference=self.reference
         ).exclude(pk=self.pk).exists():

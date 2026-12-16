@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
@@ -6,6 +7,7 @@ from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
+from django.utils import timezone
 
 from bom.forms import SubAssemblyForm
 from bom.models import SubAssembly, SubAssemblyLineItem, Team
@@ -32,6 +34,58 @@ class AssemblyReferenceTests(TestCase):
             self.assembly('SHARED', project=self.project)
         with self.assertRaises(IntegrityError), transaction.atomic():
             self.assembly('PROJECT', project=self.project)
+
+    def test_project_references_are_globally_unique_but_can_match_other_projects_children(self):
+        other_team = Team.objects.create(name='Other team')
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            SubAssembly.objects.create(
+                reference='PROJECT', name='Duplicate', revision='1.0.0', team=other_team, is_toplevel=True
+            )
+        self.assembly('PROJECT', project=self.other)
+        self.assembly('OTHER', project=self.project)
+
+    def test_create_duplicate_project_reports_error(self):
+        response = self.client.post(reverse('bom:assembly_editor_create'), {
+            'reference': 'project', 'team': self.team.pk, 'is_toplevel': 'true',
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(SubAssembly.objects.filter(is_toplevel=True, reference='PROJECT').count(), 1)
+        self.assertIn('another project', self.client.session['error_message'])
+
+    def test_form_rejects_duplicate_project_reference(self):
+        form = SubAssemblyForm(
+            data={'reference': 'PROJECT', 'name': self.other.name, 'revision': self.other.revision,
+                  'is_toplevel': 'on'},
+            instance=self.other,
+        )
+        self.assertFalse(form.is_valid())
+        self.assertIn('reference', form.errors)
+
+    def test_api_rejects_duplicate_project_reference_and_promotion(self):
+        child = self.assembly('PROJECT', project=self.other)
+        url = reverse('subassembly-detail', args=[self.other.pk])
+        response = self.client.patch(url, data=json.dumps({'reference': 'PROJECT'}), content_type='application/json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('reference', response.json())
+        response = self.client.patch(
+            reverse('subassembly-detail', args=[child.pk]),
+            data=json.dumps({'is_toplevel': True}), content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('reference', response.json())
+
+    def test_copy_project_requires_unique_reference(self):
+        self.project.instructions = 'Use `PROJECT`.'
+        self.project.save()
+        for reference in (None, 'OTHER'):
+            with self.subTest(reference=reference), self.assertRaises(ValidationError):
+                self.project.copy_tree(new_reference=reference)
+        self.assertEqual(SubAssembly.objects.filter(is_toplevel=True).count(), 2)
+        copied = self.project.copy_tree(new_reference='PROJECT-COPY')
+        self.assertEqual(copied.reference, 'PROJECT-COPY')
+        self.assertEqual(copied.instructions, 'Use `PROJECT-COPY`.')
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.instructions, 'Use `PROJECT`.')
 
     def test_edit_form_reports_duplicate_reference(self):
         first = self.assembly('FIRST', project=self.project)
@@ -105,22 +159,67 @@ class AssemblyReferenceMigrationTests(TransactionTestCase):
         Team = old_apps.get_model('bom', 'Team')
         Assembly = old_apps.get_model('bom', 'SubAssembly')
         team = Team.objects.create(name='Migration test')
-        project = Assembly.objects.create(reference='PROJECT', name='Project', revision='1.0.0', team=team)
+        created = timezone.now()
+        project = Assembly.objects.create(reference='PROJECT', name='Project', revision='1.0.0', team=team, created=created)
         Assembly.objects.filter(pk=project.pk).update(project=project, is_toplevel=True)
         first = Assembly.objects.create(
-            reference='SAME', name='First', revision='1.0.0', team=team, project=project
+            reference='SAME', name='First', revision='1.0.0', team=team, project=project, created=created
         )
         second = Assembly.objects.create(
-            reference='SAME', name='Second', revision='1.0.0', team=team, project=project
+            reference='SAME', name='Second', revision='1.0.0', team=team, project=project,
+            created=created - timedelta(days=1)
+        )
+        third = Assembly.objects.create(
+            reference='SAME', name='Third', revision='1.0.0', team=team, project=project, created=created
         )
         Assembly.objects.create(reference='SAME-2', name='Existing', revision='1.0.0', team=team, project=project)
-        Assembly.objects.create(reference='PROJECT', name='Duplicate', revision='1.0.0', team=team, project=project)
+        older_child = Assembly.objects.create(
+            reference='PROJECT', name='Duplicate', revision='1.0.0', team=team, project=project,
+            created=created - timedelta(days=1)
+        )
         try:
             executor = MigrationExecutor(connection)
             executor.migrate([self.migrate_to])
-            self.assertEqual(SubAssembly.objects.get(pk=first.pk).reference, 'SAME')
-            self.assertEqual(SubAssembly.objects.get(pk=second.pk).reference, 'SAME-3')
-            self.assertEqual(SubAssembly.objects.get(pk=project.pk).reference, 'PROJECT')
-            self.assertTrue(SubAssembly.objects.filter(project_id=project.pk, reference='PROJECT-2').exists())
+            self.assertEqual(SubAssembly.objects.get(pk=second.pk).reference, 'SAME')
+            self.assertEqual(SubAssembly.objects.get(pk=first.pk).reference, 'SAME-3')
+            self.assertEqual(SubAssembly.objects.get(pk=third.pk).reference, 'SAME-4')
+            self.assertEqual(SubAssembly.objects.get(pk=older_child.pk).reference, 'PROJECT')
+            self.assertEqual(SubAssembly.objects.get(pk=project.pk).reference, 'PROJECT-2')
+        finally:
+            MigrationExecutor(connection).migrate(MigrationExecutor(connection).loader.graph.leaf_nodes())
+
+
+class ProjectReferenceMigrationTests(TransactionTestCase):
+    def test_duplicate_roots_are_renamed_without_colliding_with_projects_or_children(self):
+        migrate_from = ('bom', '0030_unique_assembly_reference_per_project')
+        migrate_to = ('bom', '0031_unique_top_level_project_reference')
+        executor = MigrationExecutor(connection)
+        executor.migrate([migrate_from])
+        old_apps = executor.loader.project_state([migrate_from]).apps
+        Team = old_apps.get_model('bom', 'Team')
+        Assembly = old_apps.get_model('bom', 'SubAssembly')
+        team = Team.objects.create(name='Project migration test')
+        created = timezone.now()
+        first = Assembly.objects.create(
+            reference='PROJECT', name='First', revision='1.0.0', team=team, is_toplevel=True, created=created
+        )
+        second = Assembly.objects.create(
+            reference='PROJECT', name='Second', revision='1.0.0', team=team, is_toplevel=True,
+            created=created - timedelta(days=1)
+        )
+        third = Assembly.objects.create(
+            reference='PROJECT', name='Third', revision='1.0.0', team=team, is_toplevel=True, created=created
+        )
+        Assembly.objects.filter(pk=first.pk).update(project=first)
+        Assembly.objects.filter(pk=second.pk).update(project=second)
+        Assembly.objects.filter(pk=third.pk).update(project=third)
+        Assembly.objects.create(reference='PROJECT-2', name='Existing', revision='1.0.0', team=team, is_toplevel=True)
+        Assembly.objects.create(reference='PROJECT-3', name='Child', revision='1.0.0', team=team, project=first)
+        Assembly.objects.create(reference='PROJECT-3', name='Child', revision='1.0.0', team=team, project=third)
+        try:
+            MigrationExecutor(connection).migrate([migrate_to])
+            self.assertEqual(SubAssembly.objects.get(pk=second.pk).reference, 'PROJECT')
+            self.assertEqual(SubAssembly.objects.get(pk=first.pk).reference, 'PROJECT-4')
+            self.assertEqual(SubAssembly.objects.get(pk=third.pk).reference, 'PROJECT-5')
         finally:
             MigrationExecutor(connection).migrate(MigrationExecutor(connection).loader.graph.leaf_nodes())
